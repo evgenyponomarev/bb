@@ -190,10 +190,12 @@ export function ServersScreen() {
           >
             {profiles.map((profile) => {
               const isCurrent = profile.id === activeProfile?.id;
-              const routeSuffix =
+              const activeRouteName =
                 isCurrent && hasMultipleRoutes
-                  ? ` · via ${activeRouteState.activeRoute.displayName}`
-                  : "";
+                  ? activeRouteState.activeRoute.displayName
+                  : null;
+              const routeSuffix =
+                activeRouteName === null ? "" : ` · via ${activeRouteName}`;
               return (
                 <GroupedRow
                   key={profile.id}
@@ -208,15 +210,12 @@ export function ServersScreen() {
                   leading={profile.mode === "connect" ? "Globe" : "Laptop"}
                   value={
                     IS_IOS
-                      ? isCurrent && hasMultipleRoutes
-                        ? activeRouteState.activeRoute.displayName
-                        : profile.mode === "connect"
-                          ? "bb connect"
-                          : "Direct"
+                      ? (activeRouteName ??
+                        (profile.mode === "connect" ? "bb connect" : "Direct"))
                       : undefined
                   }
                   selected={isCurrent}
-                  accessibilityLabel={`${profile.label}, ${profile.mode === "connect" ? "bb connect" : "Direct"}, ${profile.serverUrl}`}
+                  accessibilityLabel={`${profile.label}, ${profile.mode === "connect" ? "bb connect" : "Direct"}, ${profile.serverUrl}${activeRouteName === null ? "" : `, via ${activeRouteName}`}`}
                   trailing={
                     IS_IOS ? (
                       isCurrent ? (
