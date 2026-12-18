@@ -601,6 +601,7 @@ function handleUpgrade(
   if (!session) {
     counters.unauthenticatedUpgrades += 1;
     const body = signInPage(url.host, url.toString());
+    socket.on("error", () => socket.destroy());
     socket.end(
       [
         "HTTP/1.1 401 Unauthorized",
