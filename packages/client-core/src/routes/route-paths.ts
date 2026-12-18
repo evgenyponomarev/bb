@@ -252,6 +252,16 @@ export function getThreadLocationPath({
     : `${path}#${MESSAGE_LINK_PARAM}=${messageSeq}`;
 }
 
+export function parseThreadLocationPath(pathname: string): string | null {
+  const encodedThreadId = THREAD_ROUTE_PATHNAME_PATTERN.exec(pathname)?.[1];
+  if (encodedThreadId === undefined) return null;
+  try {
+    return decodeURIComponent(encodedThreadId);
+  } catch {
+    return null;
+  }
+}
+
 export function parseMessageLink(href: string): MessageLinkTarget | null {
   let url: URL;
   try {
@@ -259,20 +269,16 @@ export function parseMessageLink(href: string): MessageLinkTarget | null {
   } catch {
     return null;
   }
-  const encodedThreadId = THREAD_ROUTE_PATHNAME_PATTERN.exec(url.pathname)?.[1];
+  const threadId = parseThreadLocationPath(url.pathname);
   const seq = new URLSearchParams(url.hash.slice(1)).get(MESSAGE_LINK_PARAM);
   if (
-    encodedThreadId === undefined ||
+    threadId === null ||
     seq === null ||
     !MESSAGE_LINK_SEQ_PATTERN.test(seq)
   ) {
     return null;
   }
-  try {
-    return { threadId: decodeURIComponent(encodedThreadId), seq: Number(seq) };
-  } catch {
-    return null;
-  }
+  return { threadId, seq: Number(seq) };
 }
 
 export const ROUTE_PATTERNS: readonly string[] = [

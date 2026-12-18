@@ -112,6 +112,9 @@ export const pageToShellMessageSchema = z.discriminatedUnion("type", [
       path: z.string(),
     })
     .strict(),
+  z
+    .object({ type: z.literal("settled"), id: z.string().min(1).max(64) })
+    .strict(),
   z.object({ type: z.literal("haptic"), kind: hapticKindSchema }).strict(),
   z
     .object({ type: z.literal("badge"), count: z.number().int().min(0) })

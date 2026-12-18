@@ -5,13 +5,14 @@ import {
 } from "@bb/connect-client";
 import { describeError } from "../describe-error";
 import type { ConnectServerProfile } from "../profiles/profile";
+import { retryDelayMs } from "../retry-delay";
 import { mapAuthError } from "./auth-error";
 import { installSessionCookie, type CookieStoreLike } from "./cookie-store";
 import type { SessionCacheLike } from "./session-cache";
 
 const SESSION_RENEWAL_LEAD_MS = 5 * 60 * 1000;
 const SESSION_MIN_RENEWAL_DELAY_MS = 30 * 1000;
-const SESSION_RETRY_DELAY_MS = 30 * 1000;
+export const SESSION_REQUEST_TIMEOUT_MS = 8_000;
 
 export type SessionState =
   | { status: "idle" }
@@ -36,10 +37,21 @@ export interface SessionScheduler {
   onStateChange(listener: (state: SessionState) => void): () => void;
 }
 
+function fetchSessionWithTimeout(
+  credential: ConnectCredential,
+): Promise<DesktopSession> {
+  return fetchDesktopSession(credential, (input, init) =>
+    fetch(input, {
+      ...init,
+      signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS),
+    }),
+  );
+}
+
 export function createSessionScheduler(
   deps: SessionSchedulerDeps,
 ): SessionScheduler {
-  const fetchSession = deps.fetchSession ?? fetchDesktopSession;
+  const fetchSession = deps.fetchSession ?? fetchSessionWithTimeout;
   const listeners = new Set<(state: SessionState) => void>();
 
   let generation = 0;
@@ -48,6 +60,7 @@ export function createSessionScheduler(
   let inFlight: { generation: number; promise: Promise<SessionState> } | null =
     null;
   let state: SessionState = { status: "idle" };
+  let failedRenewals = 0;
 
   function setState(next: SessionState): void {
     state = next;
@@ -114,7 +127,8 @@ export function createSessionScheduler(
         return state;
       }
       if (mode === "verify") return state;
-      const retryAt = Date.now() + SESSION_RETRY_DELAY_MS;
+      failedRenewals += 1;
+      const retryAt = Date.now() + retryDelayMs(failedRenewals);
       setState({ status: "error", detail: describeError(error), retryAt });
       scheduleAt(retryAt, startedGeneration);
       return state;
@@ -126,6 +140,7 @@ export function createSessionScheduler(
     restored: boolean,
     startedGeneration: number,
   ): void {
+    failedRenewals = 0;
     setState({ status: "authenticated", expiresAt, restored });
     scheduleAt(
       Math.max(
@@ -198,6 +213,7 @@ export function createSessionScheduler(
 
   function stop(): void {
     generation += 1;
+    failedRenewals = 0;
     clearTimer();
     profile = null;
     setState({ status: "idle" });

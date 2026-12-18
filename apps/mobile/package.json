@@ -27,6 +27,7 @@
     "@bb/sdk": "workspace:*",
     "@bb/server-contract": "workspace:*",
     "@bb/text-utils": "workspace:*",
+    "@bb/thread-view": "workspace:*",
     "@expo/metro-runtime": "~58.0.18",
     "@expo/ui": "58.1.0",
     "@gorhom/bottom-sheet": "^5.2.14",

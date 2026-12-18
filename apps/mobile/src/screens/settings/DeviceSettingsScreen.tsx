@@ -26,7 +26,7 @@ export function DeviceSettingsScreen() {
     );
   };
   const clearDataMessage =
-    "The cached page and this device's session cookie are removed, then the page reloads. Your servers and pairing stay.";
+    "The cached page, saved threads and this device's session cookie are removed, then the page reloads. Your servers and pairing stay.";
   const { profiles } = useProfiles();
   const version = nativeApplicationVersion ?? "0.0.0";
   const build = nativeBuildVersion ?? "dev";

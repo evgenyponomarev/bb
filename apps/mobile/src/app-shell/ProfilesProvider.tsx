@@ -17,6 +17,7 @@ import {
   getDeviceAuthRegistry,
   getProfileRoutesStore,
   getProfileStore,
+  getThreadCacheStore,
   nativeAppState,
 } from "@/lib/native";
 import {
@@ -96,6 +97,7 @@ export function ProfilesProvider({ children }: { children: ReactNode }) {
           await getDeviceAccessStore().remove(removedRoute.deviceCredentialId);
         }
         await store.removeProfile(id);
+        getThreadCacheStore().removeProfile(id);
         getAppProfileClientRegistry().disposeClient(id);
       },
       setActiveProfile: (id) => store.setActiveProfile(id),

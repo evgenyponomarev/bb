@@ -19,16 +19,24 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type Ref,
 } from "react";
 import { AppState, BackHandler, Platform, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebViewKeyboardFrame } from "./WebViewKeyboardFrame";
 import { WebView, type WebViewProps } from "react-native-webview";
+import {
+  getThreadLocationPath,
+  parseThreadLocationPath,
+  stripRoutePathSuffix,
+} from "@bb/client-core";
 import { revealApp, useProfiles } from "@/app-shell";
 import {
   getDeviceAccessStore,
   getDeviceAuthRegistry,
+  getThreadCacheStore,
+  getThreadCacheSync,
   nativeDeviceCrypto,
   nativeSessionCache,
 } from "@/lib/native";
@@ -47,22 +55,27 @@ import {
   resolveShellLoadPath,
   resolveShellOpen,
   resolveShellScreenState,
+  resolveRetryPhase,
+  resolveStartupState,
   revealsShellFailure,
   SHELL_ORIGIN_WHITELIST,
   shellPathFromUrl,
   shouldReloadForSession,
   subscribeToShellCommands,
   type ShellLoadPhase,
+  type StartupState,
 } from "@/lib/shell";
 import {
   addServerHref,
   firstParam,
   settingsSectionHref,
 } from "@/screens/shell/hrefs";
+import { StartupScreen, useSavedThreadList } from "@/screens/startup";
 import { useTheme } from "@/theme";
-import { Button, EmptyStatePanel, Spinner, Text, toast } from "@/ui";
+import { Button, EmptyStatePanel, Text, toast } from "@/ui";
 import { describeError } from "@/lib/describe-error";
 import { Linking } from "react-native";
+import { useShellAutoRetry } from "./useShellAutoRetry";
 import { useShellBridge } from "./useShellBridge";
 import { getActiveProfileConnector } from "@/app-shell/connector";
 import {
@@ -76,6 +89,16 @@ const ANDROID_VERSION_CODE = Number(nativeBuildVersion);
 
 const IDLE_SESSION = { status: "idle" } as const;
 const LOADING_PHASE: ShellLoadPhase = { kind: "loading" };
+const PAGE_REPORT_GRACE_MS = 4_000;
+const HAND_OVER_DELAY_MS = 150;
+const HELD_SCROLL_OFFSET = 60;
+const STALLED_STATE: OfflineState = {
+  kind: "offline",
+  title: "Cannot reach this server",
+  detail: "The server is not answering.",
+};
+
+type OfflineState = Extract<StartupState, { kind: "offline" }>;
 
 const adoptionFetch = createMobileFetch((input, init) => fetch(input, init));
 
@@ -138,6 +161,18 @@ export function ProfileWebViewScreen() {
     profileId: string;
     path: string;
   } | null>(null);
+  const liveKey = `${loadScope}#${reloadKey}`;
+  const [handedOverKey, setHandedOverKey] = useState<string | null>(null);
+  const [startupSelection, setStartupSelection] = useState<{
+    profileId: string;
+    path: string;
+  } | null>(null);
+  const [heldByReader, setHeldByReader] = useState(false);
+  const [lastOffline, setLastOffline] = useState<{
+    profileId: string;
+    state: OfflineState;
+  } | null>(null);
+  const savedThreads = useSavedThreadList(profile?.id ?? null);
 
   useEffect(() => {
     canGoBack.current = false;
@@ -159,17 +194,13 @@ export function ProfileWebViewScreen() {
     }, []),
   );
 
-  const sourceUrl = useMemo(() => {
-    if (profile === null || activeServerUrl === null) return null;
-    const path = resolveShellLoadPath({
-      openPath,
-      visitedPath:
-        visited !== null && visited.profileId === profile.id
-          ? visited.path
-          : null,
-    });
-    return buildShellUrl(activeServerUrl, path);
-  }, [activeServerUrl, openPath, profile, visited]);
+  const visitedPath =
+    visited !== null && visited.profileId === profile?.id ? visited.path : null;
+  const loadPath = resolveShellLoadPath({ openPath, visitedPath });
+  const sourceUrl =
+    profile === null || activeServerUrl === null
+      ? null
+      : buildShellUrl(activeServerUrl, loadPath);
 
   const rememberPath = useCallback(
     (path: string) => {
@@ -181,6 +212,10 @@ export function ProfileWebViewScreen() {
           ? previous
           : { profileId: profile.id, path },
       );
+      const threadId = threadIdForPath(path);
+      if (threadId !== null) {
+        getThreadCacheSync().noteOpened(profile.id, threadId);
+      }
     },
     [profile],
   );
@@ -241,6 +276,8 @@ export function ProfileWebViewScreen() {
 
   const openRequest = useEffectEvent(
     (profileId: string | undefined, path: string | undefined) => {
+      setStartupSelection(null);
+      setHeldByReader(false);
       const switchingProfile =
         profileId !== undefined &&
         profileId !== activeProfile?.id &&
@@ -286,6 +323,7 @@ export function ProfileWebViewScreen() {
     bridge.send({ type: "servers", servers });
   }, [bridge, servers]);
 
+  const profileId = profile?.id ?? null;
   const connectProfileId = profile?.mode === "connect" ? profile.id : null;
   useEffect(
     () =>
@@ -297,11 +335,14 @@ export function ProfileWebViewScreen() {
           if (connectProfileId !== null) {
             void nativeSessionCache.clear(connectProfileId);
           }
+          if (profileId !== null) {
+            getThreadCacheStore().removeProfile(profileId);
+          }
         }
         setLoad({ kind: "loading" });
         setReloadKey((value) => value + 1);
       }),
-    [connectProfileId, setLoad],
+    [connectProfileId, profileId, setLoad],
   );
 
   const safeArea = useMemo(
@@ -380,7 +421,7 @@ export function ProfileWebViewScreen() {
   const retry = useCallback(() => {
     setLoad({ kind: "loading" });
     setReloadKey((value) => value + 1);
-    void getActiveProfileConnector().recheckRoutes();
+    getActiveProfileConnector().retryNow();
   }, [setLoad]);
 
   const screen = resolveShellScreenState({
@@ -397,39 +438,160 @@ export function ProfileWebViewScreen() {
     if (showsFailure) revealApp();
   }, [showsFailure]);
 
+  if (
+    screen.kind !== "webview" &&
+    (load.kind === "ready" || load.kind === "loaded")
+  ) {
+    setLoad(LOADING_PHASE);
+    setHandedOverKey(null);
+  }
+
+  const isLoaded = load.kind === "loaded";
+  useEffect(() => {
+    if (!isLoaded) return;
+    const timer = setTimeout(
+      () =>
+        setLoad((previous) =>
+          previous.kind === "loaded" ? { kind: "ready" } : previous,
+        ),
+      PAGE_REPORT_GRACE_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [isLoaded, setLoad]);
+
+  const startup = resolveStartupState({
+    screen,
+    load,
+    requiresSession: usingConnectRoute,
+    hasSavedThreads: savedThreads !== null && savedThreads.threads.length > 0,
+  });
+  const pageLive =
+    screen.kind === "webview" &&
+    screen.serverErrorStatus === null &&
+    load.kind === "ready";
+  const awaitingHandOver = pageLive && handedOverKey !== liveKey;
+  const showsStartup =
+    profile !== null && (startup.kind !== "hidden" || awaitingHandOver);
+
+  const knownOffline =
+    lastOffline !== null && lastOffline.profileId === profileId
+      ? lastOffline.state
+      : null;
+  if (
+    profileId !== null &&
+    startup.kind === "offline" &&
+    startup.detail !== knownOffline?.detail
+  ) {
+    setLastOffline({ profileId, state: startup });
+  }
+  if (pageLive && lastOffline !== null) setLastOffline(null);
+  const startupState =
+    startup.kind === "connecting" && knownOffline !== null
+      ? knownOffline
+      : startup;
+
+  const startupPath =
+    startupSelection !== null && startupSelection.profileId === profileId
+      ? startupSelection.path
+      : loadPath;
+  const startupThreadId = threadIdForPath(startupPath);
+  const openInStartup = (path: string) => {
+    if (profileId === null) return;
+    setStartupSelection({ profileId, path });
+    setHeldByReader(false);
+  };
+
+  const showStartupPathInPage = useEffectEvent(() => {
+    if (startupPath !== loadPath) openRequest(undefined, startupPath);
+  });
+  useEffect(() => {
+    if (!awaitingHandOver || heldByReader) return;
+    let cancel = () => {};
+    const timer = setTimeout(() => {
+      showStartupPathInPage();
+      cancel = bridge.whenSettled(startupPath, () => {
+        setStartupSelection(null);
+        setHandedOverKey(liveKey);
+      });
+    }, HAND_OVER_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+      cancel();
+    };
+  }, [awaitingHandOver, bridge, heldByReader, liveKey, startupPath]);
+
+  const shellRetry = useShellAutoRetry({
+    phase: resolveRetryPhase({ screen, load, startup }),
+    onRetry: (reason) => {
+      if (reason === "stalled") {
+        getActiveProfileConnector().reportLoadFailure();
+        if (profileId !== null) {
+          setLastOffline({ profileId, state: STALLED_STATE });
+        }
+      }
+      retry();
+    },
+  });
+
   if (screen.kind === "no-profile") {
     return <Redirect href="/settings/servers/add" />;
   }
 
-  if (screen.kind === "loading") {
-    return (
+  return (
+    <View className="flex-1">
       <View
-        className="flex-1 items-center justify-center gap-3"
-        testID="shell-loading"
+        className="flex-1"
+        accessibilityElementsHidden={showsStartup}
+        importantForAccessibility={
+          showsStartup ? "no-hide-descendants" : "auto"
+        }
       >
-        <Spinner />
-        <Text className="text-sm text-muted-foreground">{screen.message}</Text>
+        {renderPage()}
       </View>
-    );
-  }
+      {showsStartup && profile !== null ? (
+        <StartupScreen
+          key={profile.id}
+          profileId={profile.id}
+          serverLabel={profile.label}
+          state={startupState}
+          held={awaitingHandOver && heldByReader}
+          list={savedThreads}
+          threadId={startupThreadId}
+          onOpenThread={(thread) => {
+            getThreadCacheSync().noteOpened(profile.id, thread.id);
+            openInStartup(
+              getThreadLocationPath({
+                threadId: thread.id,
+                projectId: thread.projectId,
+              }),
+            );
+          }}
+          onBack={() => openInStartup("/")}
+          onGoLive={() => setHeldByReader(false)}
+          onRetry={retry}
+          onOpenSettings={openDeviceSettings}
+          onScrollOffset={(offset) =>
+            setHeldByReader(offset > HELD_SCROLL_OFFSET)
+          }
+          onLayout={revealApp}
+        />
+      ) : null}
+    </View>
+  );
 
-  if (screen.kind === "error") {
-    return (
-      <View className="flex-1 justify-center p-6" testID="shell-error">
-        <EmptyStatePanel>
-          <View className="items-center gap-3">
-            <Text className="text-center text-base font-semibold">
-              {screen.title}
-            </Text>
-            <Text className="text-center text-sm text-muted-foreground">
-              {screen.detail}
-            </Text>
-            {screen.action === "retry" ? (
-              <Button testID="shell-retry" onPress={retry}>
-                Try again
-              </Button>
-            ) : null}
-            {screen.action === "re-pair" ? (
+  function renderPage(): ReactNode {
+    if (screen.kind === "loading" || screen.kind === "no-profile") return null;
+    if (screen.kind === "error") {
+      return screen.action === "re-pair" ? (
+        <View className="flex-1 justify-center p-6" testID="shell-error">
+          <EmptyStatePanel>
+            <View className="items-center gap-3">
+              <Text className="text-center text-base font-semibold">
+                {screen.title}
+              </Text>
+              <Text className="text-center text-sm text-muted-foreground">
+                {screen.detail}
+              </Text>
               <Button
                 testID="shell-repair"
                 onPress={() =>
@@ -444,162 +606,164 @@ export function ProfileWebViewScreen() {
               >
                 Pair again
               </Button>
-            ) : null}
+              <Button
+                variant="ghost"
+                testID="shell-device-settings"
+                onPress={openDeviceSettings}
+              >
+                Device settings
+              </Button>
+            </View>
+          </EmptyStatePanel>
+        </View>
+      ) : null;
+    }
+    if (
+      activeServerUrl === null ||
+      loadScope === null ||
+      sourceUrl === null ||
+      handshake === null
+    ) {
+      return null;
+    }
+    return (
+      <WebViewKeyboardFrame
+        style={{ flex: 1, backgroundColor: tokens.background }}
+        testID="shell-webview"
+      >
+        <ShellWebView
+          key={`${loadScope}#${reloadKey}`}
+          ref={webViewRef}
+          initialUrl={sourceUrl}
+          style={{ backgroundColor: tokens.background }}
+          originWhitelist={SHELL_ORIGIN_WHITELIST}
+          sharedCookiesEnabled
+          javaScriptEnabled
+          domStorageEnabled
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          mediaCapturePermissionGrantType="grant"
+          hideKeyboardAccessoryView
+          allowsBackForwardNavigationGestures={false}
+          bounces={false}
+          setBuiltInZoomControls={false}
+          pullToRefreshEnabled={false}
+          automaticallyAdjustContentInsets={false}
+          contentInsetAdjustmentBehavior="never"
+          webviewDebuggingEnabled={__DEV__}
+          injectedJavaScript={
+            Platform.OS === "ios"
+              ? `(function () {
+                const viewport = document.querySelector('meta[name="viewport"]');
+                if (viewport) viewport.content += ", maximum-scale=1, user-scalable=no";
+              })(); true;`
+              : undefined
+          }
+          injectedJavaScriptBeforeContentLoaded={buildBridgeInjectionScript(
+            handshake,
+            servers,
+          )}
+          onMessage={(event) => {
+            canGoBack.current = event.nativeEvent.canGoBack;
+            bridge.onMessage(event);
+          }}
+          onShouldStartLoadWithRequest={(request) => {
+            if (
+              request.isTopFrame === false &&
+              allowsSubframeLoad(request.url, activeServerUrl)
+            ) {
+              return true;
+            }
+            if (isShellNavigation(request.url, activeServerUrl)) return true;
+            if (isExternallyOpenable(request.url)) {
+              void Linking.openURL(request.url).catch(() => undefined);
+            }
+            return false;
+          }}
+          onFileDownload={
+            SHELL_NATIVE_DOWNLOADS_SUPPORTED ? onFileDownload : undefined
+          }
+          onOpenWindow={
+            !SHELL_NATIVE_DOWNLOADS_SUPPORTED
+              ? undefined
+              : (event) => {
+                  const { targetUrl } = event.nativeEvent;
+                  switch (resolveOpenWindowAction(targetUrl, activeServerUrl)) {
+                    case "save":
+                      webViewRef.current?.injectJavaScript(
+                        `var link = document.createElement("a");link.href = ${JSON.stringify(targetUrl)};link.download = "";document.body.append(link);link.click();link.remove();true;`,
+                      );
+                      return;
+                    case "navigate":
+                      webViewRef.current?.injectJavaScript(
+                        `window.location.assign(${JSON.stringify(targetUrl)});true;`,
+                      );
+                      return;
+                    case "external":
+                      void Linking.openURL(targetUrl).catch(() => undefined);
+                      return;
+                    case "ignore":
+                      return;
+                  }
+                }
+          }
+          onLoadStart={() => {
+            pageNavigates.current = false;
+            bridge.resetVoice();
+          }}
+          onNavigationStateChange={(state) => {
+            canGoBack.current = state.canGoBack;
+            const path = shellPathFromUrl(state.url, activeServerUrl);
+            if (path !== null) rememberPath(path);
+          }}
+          onLoadProgress={() => shellRetry.current?.noteProgress()}
+          onLoadEnd={() =>
+            setLoad((previous) =>
+              previous.kind === "loading" ? { kind: "loaded" } : previous,
+            )
+          }
+          onError={(event) => {
+            getActiveProfileConnector().reportLoadFailure();
+            setLoad({
+              kind: "failed",
+              detail: event.nativeEvent.description || "Unknown error",
+            });
+          }}
+          onHttpError={(event) => {
+            const { statusCode } = event.nativeEvent;
+            if (statusCode >= 400)
+              setLoad({ kind: "http-error", status: statusCode });
+          }}
+          onContentProcessDidTerminate={() => {
+            bridge.resetVoice();
+            retry();
+          }}
+          onRenderProcessGone={retry}
+        />
+        {screen.serverErrorStatus !== null ? (
+          <View
+            pointerEvents="box-none"
+            className="absolute inset-x-0 bottom-0 items-center"
+            style={{ paddingBottom: insets.bottom + 16 }}
+            testID="shell-server-error"
+          >
             <Button
-              variant="ghost"
-              testID="shell-device-settings"
+              variant="outline"
+              icon="Settings"
+              testID="shell-server-error-device-settings"
               onPress={openDeviceSettings}
             >
               Device settings
             </Button>
           </View>
-        </EmptyStatePanel>
-      </View>
+        ) : null}
+      </WebViewKeyboardFrame>
     );
   }
+}
 
-  if (
-    profile === null ||
-    activeServerUrl === null ||
-    loadScope === null ||
-    sourceUrl === null ||
-    handshake === null
-  ) {
-    return null;
-  }
-
-  return (
-    <WebViewKeyboardFrame
-      style={{ flex: 1, backgroundColor: tokens.background }}
-      testID="shell-webview"
-    >
-      <ShellWebView
-        key={`${loadScope}#${reloadKey}`}
-        ref={webViewRef}
-        initialUrl={sourceUrl}
-        style={{ backgroundColor: tokens.background }}
-        originWhitelist={SHELL_ORIGIN_WHITELIST}
-        sharedCookiesEnabled
-        javaScriptEnabled
-        domStorageEnabled
-        allowsInlineMediaPlayback
-        mediaPlaybackRequiresUserAction={false}
-        mediaCapturePermissionGrantType="grant"
-        hideKeyboardAccessoryView
-        allowsBackForwardNavigationGestures={false}
-        bounces={false}
-        setBuiltInZoomControls={false}
-        pullToRefreshEnabled={false}
-        automaticallyAdjustContentInsets={false}
-        contentInsetAdjustmentBehavior="never"
-        webviewDebuggingEnabled={__DEV__}
-        injectedJavaScript={
-          Platform.OS === "ios"
-            ? `(function () {
-                const viewport = document.querySelector('meta[name="viewport"]');
-                if (viewport) viewport.content += ", maximum-scale=1, user-scalable=no";
-              })(); true;`
-            : undefined
-        }
-        injectedJavaScriptBeforeContentLoaded={buildBridgeInjectionScript(
-          handshake,
-          servers,
-        )}
-        onMessage={(event) => {
-          canGoBack.current = event.nativeEvent.canGoBack;
-          bridge.onMessage(event);
-        }}
-        onShouldStartLoadWithRequest={(request) => {
-          if (
-            request.isTopFrame === false &&
-            allowsSubframeLoad(request.url, activeServerUrl)
-          ) {
-            return true;
-          }
-          if (isShellNavigation(request.url, activeServerUrl)) return true;
-          if (isExternallyOpenable(request.url)) {
-            void Linking.openURL(request.url).catch(() => undefined);
-          }
-          return false;
-        }}
-        onFileDownload={
-          SHELL_NATIVE_DOWNLOADS_SUPPORTED ? onFileDownload : undefined
-        }
-        onOpenWindow={
-          !SHELL_NATIVE_DOWNLOADS_SUPPORTED
-            ? undefined
-            : (event) => {
-                const { targetUrl } = event.nativeEvent;
-                switch (resolveOpenWindowAction(targetUrl, activeServerUrl)) {
-                  case "save":
-                    webViewRef.current?.injectJavaScript(
-                      `var link = document.createElement("a");link.href = ${JSON.stringify(targetUrl)};link.download = "";document.body.append(link);link.click();link.remove();true;`,
-                    );
-                    return;
-                  case "navigate":
-                    webViewRef.current?.injectJavaScript(
-                      `window.location.assign(${JSON.stringify(targetUrl)});true;`,
-                    );
-                    return;
-                  case "external":
-                    void Linking.openURL(targetUrl).catch(() => undefined);
-                    return;
-                  case "ignore":
-                    return;
-                }
-              }
-        }
-        onLoadStart={() => {
-          pageNavigates.current = false;
-          bridge.resetVoice();
-        }}
-        onNavigationStateChange={(state) => {
-          canGoBack.current = state.canGoBack;
-          const path = shellPathFromUrl(state.url, activeServerUrl);
-          if (path !== null) rememberPath(path);
-        }}
-        onLoadEnd={() =>
-          setLoad((previous) =>
-            previous.kind === "loading" ? { kind: "ready" } : previous,
-          )
-        }
-        onError={(event) => {
-          getActiveProfileConnector().reportLoadFailure();
-          setLoad({
-            kind: "failed",
-            detail: event.nativeEvent.description || "Unknown error",
-          });
-        }}
-        onHttpError={(event) => {
-          const { statusCode } = event.nativeEvent;
-          if (statusCode >= 400)
-            setLoad({ kind: "http-error", status: statusCode });
-        }}
-        onContentProcessDidTerminate={() => {
-          bridge.resetVoice();
-          retry();
-        }}
-        onRenderProcessGone={retry}
-      />
-      {screen.serverErrorStatus !== null ? (
-        <View
-          pointerEvents="box-none"
-          className="absolute inset-x-0 bottom-0 items-center"
-          style={{ paddingBottom: insets.bottom + 16 }}
-          testID="shell-server-error"
-        >
-          <Button
-            variant="outline"
-            icon="Settings"
-            testID="shell-server-error-device-settings"
-            onPress={openDeviceSettings}
-          >
-            Device settings
-          </Button>
-        </View>
-      ) : null}
-    </WebViewKeyboardFrame>
-  );
+function threadIdForPath(path: string): string | null {
+  return parseThreadLocationPath(stripRoutePathSuffix(path));
 }
 
 type ShellWebViewProps = Omit<WebViewProps, "source"> & {

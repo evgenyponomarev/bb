@@ -13,6 +13,15 @@ own: first-run pairing (Direct URL and bb connect QR / code enrollment),
 saved servers, This device settings (appearance, haptics, notifications,
 reload the page, clear website data), push registration and notification
 taps, deep links, quick actions, share intents and the connection banner.
+Until the page is live, `src/screens/startup` covers the WebView with the
+threads saved on the phone and the connection status. `src/lib/thread-cache`
+keeps that copy: while connected it saves the thread list plus the latest
+messages of the 30 most recent and 10 last opened threads in the app's cache
+directory, refetching only threads that changed. Removing a server, clearing
+website data or a revoked sign-in deletes its copy. Failed and stalled loads
+retry on their own (`src/lib/shell/shell-retry.ts`); the page takes over once
+it has replaced its loading skeletons, or on **Go live** if the reader has
+scrolled.
 External links use the web app's `shellOpenExternal` helper and the native
 bridge to open through the OS URL handler. Application links use the version-3
 `open-application` request: the shared web UI handles confirmation and saved

@@ -13,6 +13,7 @@ import {
   ServerPaletteSync,
   QuickActionsHandler,
   ShareIntentHandler,
+  ThreadCacheSyncHost,
   useAppBoot,
 } from "@/app-shell";
 import { PushNotificationsHost } from "@/notifications";
@@ -40,6 +41,7 @@ export default function RootLayout() {
               <ThemeProvider palette={palette}>
                 <ProfilesProvider>
                   <ServerPaletteSync />
+                  <ThreadCacheSyncHost />
                   <SheetProvider>
                     <RootNavigator />
                     <ShareIntentHandler />

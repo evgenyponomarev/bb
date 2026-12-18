@@ -3,7 +3,9 @@ import type { SessionState } from "../session/session-scheduler";
 import {
   resolveShellLoadPath,
   resolveShellOpen,
+  resolveRetryPhase,
   resolveShellScreenState,
+  resolveStartupState,
   revealsShellFailure,
   shouldReloadForSession,
   type ShellLoadPhase,
@@ -112,6 +114,118 @@ describe("resolveShellScreenState", () => {
         load: { kind: "loading" },
       }),
     ).toEqual({ kind: "webview", serverErrorStatus: null });
+  });
+});
+
+function startupFor(input: {
+  load: ShellLoadPhase;
+  session?: SessionState;
+  requiresSession?: boolean;
+  hasSavedThreads?: boolean;
+}) {
+  const requiresSession = input.requiresSession ?? false;
+  const screen = resolveShellScreenState({
+    ...BASE,
+    hasProfile: true,
+    requiresSession,
+    session: input.session ?? (requiresSession ? AUTHENTICATED : IDLE),
+    load: input.load,
+  });
+  const startup = resolveStartupState({
+    screen,
+    load: input.load,
+    requiresSession,
+    hasSavedThreads: input.hasSavedThreads ?? true,
+  });
+  return {
+    startup,
+    retry: resolveRetryPhase({ screen, load: input.load, startup }),
+  };
+}
+
+describe("resolveStartupState", () => {
+  it("covers the page until the web app reports in", () => {
+    expect(startupFor({ load: { kind: "loading" } })).toEqual({
+      startup: { kind: "connecting" },
+      retry: "loading",
+    });
+    expect(startupFor({ load: { kind: "loaded" } })).toEqual({
+      startup: { kind: "connecting" },
+      retry: "waiting",
+    });
+    expect(startupFor({ load: READY })).toEqual({
+      startup: { kind: "hidden" },
+      retry: "live",
+    });
+  });
+
+  it("stays up while bb connect signs in and leaves that retry to the session", () => {
+    expect(
+      startupFor({
+        requiresSession: true,
+        session: { status: "authenticating" },
+        load: { kind: "loading" },
+      }),
+    ).toEqual({ startup: { kind: "connecting" }, retry: "waiting" });
+    expect(
+      startupFor({
+        requiresSession: true,
+        session: { status: "error", detail: "timed out", retryAt: 0 },
+        load: { kind: "loading" },
+      }),
+    ).toEqual({
+      startup: {
+        kind: "offline",
+        title: "Cannot reach this server",
+        detail: "timed out",
+      },
+      retry: "waiting",
+    });
+  });
+
+  it("retries a failed load with or without saved threads", () => {
+    for (const hasSavedThreads of [true, false]) {
+      const { startup, retry } = startupFor({
+        hasSavedThreads,
+        load: { kind: "failed", detail: "timed out" },
+      });
+      expect(startup.kind).toBe("offline");
+      expect(retry).toBe("failed");
+    }
+  });
+
+  it("covers a gateway error only when there is something saved to show", () => {
+    const load: ShellLoadPhase = { kind: "http-error", status: 503 };
+    expect(startupFor({ load })).toMatchObject({
+      startup: { kind: "offline" },
+      retry: "failed",
+    });
+    expect(startupFor({ load, hasSavedThreads: false })).toEqual({
+      startup: { kind: "hidden" },
+      retry: "waiting",
+    });
+  });
+
+  it("never covers a proxy's sign-in page or the pair-again panel", () => {
+    expect(
+      startupFor({ load: { kind: "http-error", status: 401 } }).startup,
+    ).toEqual({ kind: "hidden" });
+    expect(
+      startupFor({
+        requiresSession: true,
+        session: { status: "auth-required", detail: "revoked" },
+        load: { kind: "failed", detail: "timed out" },
+      }),
+    ).toEqual({ startup: { kind: "hidden" }, retry: "waiting" });
+  });
+
+  it("stays up while bb connect renews a rejected session", () => {
+    expect(
+      startupFor({
+        requiresSession: true,
+        load: { kind: "http-error", status: 401 },
+      }),
+    ).toEqual({ startup: { kind: "connecting" }, retry: "failed" });
   });
 });
 

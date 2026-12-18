@@ -26,6 +26,7 @@ export const SF_SYMBOL_MAP = {
   Bell: "bell",
   Camera: "camera",
   Check: "checkmark",
+  ChevronLeft: "chevron.left",
   ChevronRight: "chevron.right",
   CircleCheck: "checkmark.circle",
   CircleCheckFilled: "checkmark.circle.fill",

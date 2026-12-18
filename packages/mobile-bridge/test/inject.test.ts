@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildBridgeEventScript,
   buildBridgeInjectionScript,
+  buildSettledProbeScript,
   parsePageToShellMessage,
+  SETTLE_TIMEOUT_MS,
   type NativeShellApi,
   type NativeShellHandshake,
 } from "../src/index.js";
@@ -458,6 +460,57 @@ describe("native keyboard image paste", () => {
       await vi.waitFor(() => expect(body.blob).toHaveBeenCalled());
       await body.blob.mock.results[0]?.value;
       expect(dispatchEvent).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("buildSettledProbeScript", () => {
+  function setup() {
+    const page = { pathname: "/", loading: true };
+    const { posted, run, fakeWindow } = installBridge(
+      {},
+      { document: { querySelector: () => (page.loading ? {} : null) } },
+    );
+    Object.defineProperty(fakeWindow.location, "pathname", {
+      get: () => page.pathname,
+    });
+    run(
+      buildSettledProbeScript({ id: "s1", path: "/threads/thr_a?panel=files" }),
+    );
+    return { page, posted };
+  }
+
+  it("reports once the requested page has replaced its loading state", async () => {
+    vi.useFakeTimers();
+    try {
+      const { page, posted } = setup();
+      page.loading = false;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(posted).toEqual([]);
+
+      page.pathname = "/threads/thr_a";
+      page.loading = true;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(posted).toEqual([]);
+
+      page.loading = false;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(posted.map((raw) => parsePageToShellMessage(raw))).toEqual([
+        { ok: true, message: { type: "settled", id: "s1" } },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives up waiting on a page that keeps loading", async () => {
+    vi.useFakeTimers();
+    try {
+      const { posted } = setup();
+      await vi.advanceTimersByTimeAsync(SETTLE_TIMEOUT_MS + 100);
+      expect(posted).toHaveLength(1);
     } finally {
       vi.useRealTimers();
     }

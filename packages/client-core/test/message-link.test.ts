@@ -1,6 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
-import { getThreadLocationPath, parseMessageLink } from "../src/index.js";
+import {
+  getThreadLocationPath,
+  parseMessageLink,
+  parseThreadLocationPath,
+} from "../src/index.js";
+
+describe("thread paths", () => {
+  it("reads the thread a path opens, and only from thread paths", () => {
+    expect(parseThreadLocationPath("/threads/thr_abc")).toBe("thr_abc");
+    expect(parseThreadLocationPath("/projects/proj_a/threads/thr_abc")).toBe(
+      "thr_abc",
+    );
+    expect(parseThreadLocationPath("/threads/%E0%A4%A")).toBeNull();
+    expect(parseThreadLocationPath("/")).toBeNull();
+    expect(parseThreadLocationPath("/settings/threads/x/y")).toBeNull();
+  });
+});
 
 describe("message links", () => {
   it("round-trips project and projectless thread links", () => {

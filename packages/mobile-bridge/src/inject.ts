@@ -190,3 +190,37 @@ export function buildBridgeEventScript(event: unknown): string {
 true;
 `;
 }
+
+export const PAGE_LOADING_SELECTOR =
+  '[role="status"][aria-label="Loading"],[role="status"][aria-label="Loading thread"]';
+const SETTLE_POLL_MS = 50;
+const SETTLE_QUIET_POLLS = 2;
+export const SETTLE_TIMEOUT_MS = 5_000;
+
+export function buildSettledProbeScript(args: {
+  id: string;
+  path: string;
+}): string {
+  return `
+(function () {
+  try {
+    var id = ${encodeForScript(args.id)};
+    var pathname = ${encodeForScript(args.path)}.split(/[?#]/)[0];
+    var deadline = Date.now() + ${SETTLE_TIMEOUT_MS};
+    var quiet = 0;
+    var check = function () {
+      var settled = window.location.pathname.endsWith(pathname)
+        && document.querySelector(${encodeForScript(PAGE_LOADING_SELECTOR)}) === null;
+      quiet = settled ? quiet + 1 : 0;
+      if (quiet < ${SETTLE_QUIET_POLLS} && Date.now() < deadline) {
+        setTimeout(check, ${SETTLE_POLL_MS});
+        return;
+      }
+      window.ReactNativeWebView.postMessage(JSON.stringify({ type: "settled", id: id }));
+    };
+    check();
+  } catch (error) {}
+})();
+true;
+`;
+}

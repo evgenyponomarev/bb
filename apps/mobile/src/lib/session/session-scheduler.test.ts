@@ -277,7 +277,7 @@ describe("createSessionScheduler", () => {
     expect(fetchSession).toHaveBeenCalledTimes(1);
   });
 
-  it("retries transient failures after 30s and on renewIfDue", async () => {
+  it("backs off between transient failures and retries on renewIfDue", async () => {
     const { fetchSession, scheduler } = setup();
     fetchSession.mockRejectedValueOnce(
       new ConnectListError("network", "offline"),
@@ -286,12 +286,17 @@ describe("createSessionScheduler", () => {
     expect(state).toEqual({
       status: "error",
       detail: "offline",
-      retryAt: Date.now() + 30_000,
+      retryAt: Date.now() + 2_000,
     });
 
     fetchSession.mockRejectedValueOnce(new TypeError("Network request failed"));
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(fetchSession).toHaveBeenCalledTimes(2);
+    expect(scheduler.getState()).toEqual({
+      status: "error",
+      detail: "Network request failed",
+      retryAt: Date.now() + 4_000,
+    });
 
     fetchSession.mockResolvedValueOnce(session(Date.now() + HOUR));
     scheduler.renewIfDue();

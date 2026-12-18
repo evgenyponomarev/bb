@@ -29,5 +29,8 @@ export {
 export {
   buildBridgeEventScript,
   buildBridgeInjectionScript,
+  buildSettledProbeScript,
+  PAGE_LOADING_SELECTOR,
+  SETTLE_TIMEOUT_MS,
   type NativeShellApi,
 } from "./inject.js";

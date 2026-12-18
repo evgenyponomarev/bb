@@ -122,8 +122,7 @@ env:
     id: "connect-done"
 # Home through the gate: session cookie on every fetch and on the /ws upgrade.
 - extendedWaitUntil:
-    visible:
-      id: "shell-webview"
+    visible: ".*(Not now|Ask anything).*"
     timeout: 30000
 - runFlow:
     when:
@@ -133,6 +132,8 @@ env:
 - extendedWaitUntil:
     visible: ".*Ask anything.*"
     timeout: 60000
+- assertVisible:
+    id: "shell-webview"
 - takeScreenshot: p5-connect-home
 # Servers list: both saved profiles use bb connect.
 - runFlow:

@@ -31,6 +31,7 @@ describe("parsePageToShellMessage", () => {
   it("accepts every message kind the contract defines", () => {
     const cases: unknown[] = [
       { type: "ready", path: "/threads/thr_1" },
+      { type: "settled", id: "s1" },
       { type: "capabilities", capabilities: ["navigate"] },
       { type: "title", title: "bb", path: "/" },
       { type: "haptic", kind: "impact-medium" },

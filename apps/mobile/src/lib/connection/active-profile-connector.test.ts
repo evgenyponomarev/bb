@@ -232,6 +232,24 @@ describe("createActiveProfileConnector", () => {
     expect(connector.getSnapshot()?.client).toBe(snap?.client);
   });
 
+  it("retries a failed sign-in at once when asked, not on its backoff", async () => {
+    const { fetchSession, connector } = setup();
+    fetchSession.mockRejectedValueOnce(new TypeError("Network request failed"));
+    connector.activate(connect);
+    await settle();
+    expect(connector.getSnapshot()?.session.status).toBe("error");
+
+    fetchSession.mockResolvedValueOnce(sessionCookie("fresh"));
+    connector.retryNow();
+    await settle();
+    expect(fetchSession).toHaveBeenCalledTimes(2);
+    expect(connector.getSnapshot()?.session.status).toBe("authenticated");
+
+    connector.retryNow();
+    await settle();
+    expect(fetchSession).toHaveBeenCalledTimes(2);
+  });
+
   it("installs the device's short WebView session before opening the socket", async () => {
     let installCookie: () => void = () => {};
     const installed: { name: string; value: string; webKit: boolean }[] = [];

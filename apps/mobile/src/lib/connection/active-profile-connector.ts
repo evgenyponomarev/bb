@@ -8,6 +8,7 @@ import {
 import type { ConnectServerProfile, ServerProfile } from "../profiles/profile";
 import { refetchQueriesRejectedBeforeSession } from "../query/session-invalidation";
 import type { AppStateLike } from "../realtime/app-state";
+import { retryDelayMs } from "../retry-delay";
 import {
   SERVER_ROUTE_PROBE_TIMEOUT_MS,
   anchorRouteForProfile,
@@ -56,6 +57,7 @@ export interface ActiveProfileConnector {
   pinRoute(url: string | null): Promise<void>;
   reportLoadFailure(): void;
   recheckRoutes(): Promise<void>;
+  retryNow(): void;
   subscribe(listener: () => void): () => void;
 }
 
@@ -99,7 +101,7 @@ export const DIRECT_ACCESS_REVOKED_DETAIL =
   "This bb no longer accepts this phone’s sign-in. Sign in again with a new code.";
 export const DEVICE_BROWSER_SESSION_REFRESH_MS = 45 * 60_000;
 export const DEVICE_BROWSER_SESSION_MIN_REMAINING_MS = 15 * 60_000;
-export const DEVICE_BROWSER_SESSION_RETRY_MS = 30_000;
+export const DEVICE_BROWSER_SESSION_MIN_REFRESH_MS = 30_000;
 export const ROUTE_FOREGROUND_CHECK_DEBOUNCE_MS = 5_000;
 export const ROUTE_FAILOVER_COOLDOWN_MS = 2_000;
 
@@ -153,6 +155,7 @@ export function createActiveProfileConnector(
   let teardownProfile: (() => void) | null = null;
   let teardownRoute: (() => void) | null = null;
   let renewCurrent: (() => Promise<boolean>) | null = null;
+  let retrySession: (() => void) | null = null;
   let learning = false;
   let selecting = false;
   let lastForegroundCheckAt = -Infinity;
@@ -200,6 +203,7 @@ export function createActiveProfileConnector(
     const current = teardownRoute;
     teardownRoute = null;
     renewCurrent = null;
+    retrySession = null;
     current?.();
   }
 
@@ -675,6 +679,7 @@ export function createActiveProfileConnector(
     let disconnectRealtime: (() => void) | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     let sessionExpiresAt = 0;
+    let failedRefreshes = 0;
     let unsubscribeRevoked: (() => void) | null = null;
     let unsubscribeConfig: (() => void) | null = null;
     let unsubscribeConnectFailed: (() => void) | null = null;
@@ -733,11 +738,12 @@ export function createActiveProfileConnector(
         await installDeviceBrowserCookie(deps.cookieStore, route.url, session);
         if (!isCurrentRoute()) return;
         sessionExpiresAt = session.expiresAt;
+        failedRefreshes = 0;
         scheduleRefresh(
           Math.min(
             DEVICE_BROWSER_SESSION_REFRESH_MS,
             Math.max(
-              DEVICE_BROWSER_SESSION_RETRY_MS,
+              DEVICE_BROWSER_SESSION_MIN_REFRESH_MS,
               session.expiresAt -
                 now() -
                 DEVICE_BROWSER_SESSION_MIN_REMAINING_MS,
@@ -773,12 +779,14 @@ export function createActiveProfileConnector(
         ) {
           void checkRoutesOnFailure(profile, route, generation, 1);
         }
-        scheduleRefresh(DEVICE_BROWSER_SESSION_RETRY_MS);
+        failedRefreshes += 1;
+        const delayMs = retryDelayMs(failedRefreshes);
+        scheduleRefresh(delayMs);
         if (disconnectRealtime === null) {
           publishSession({
             status: "error",
             detail: `Could not start this phone’s session: ${describeError(error)}`,
-            retryAt: now() + DEVICE_BROWSER_SESSION_RETRY_MS,
+            retryAt: now() + delayMs,
           });
         }
       }
@@ -807,6 +815,9 @@ export function createActiveProfileConnector(
           checking = false;
         });
     });
+    retrySession = () => {
+      if (disconnectRealtime === null) void refreshBrowserSession(auth);
+    };
     renewCurrent = async () => {
       const before = sessionExpiresAt;
       await refreshBrowserSession(auth);
@@ -819,6 +830,7 @@ export function createActiveProfileConnector(
     teardownRoute = () => {
       disposed = true;
       renewCurrent = null;
+      retrySession = null;
       clearRefresh();
       appStateSubscription.remove();
       unsubscribeAuthFailure();
@@ -918,6 +930,9 @@ export function createActiveProfileConnector(
       publishSession(session);
     });
     const unbindAppState = bindSessionToAppState(scheduler, deps.appState);
+    retrySession = () => {
+      if (scheduler.getState().status === "error") void scheduler.renewNow();
+    };
 
     let verifying = false;
     const verifySession = (): void => {
@@ -1078,6 +1093,12 @@ export function createActiveProfileConnector(
     void selectAndActivate(profile, generation, { showSelecting: true });
   }
 
+  async function recheckRoutes(): Promise<void> {
+    const profile = activeProfile;
+    if (profile === null) return;
+    await checkRoutesOnForeground(profile, profileGeneration, true);
+  }
+
   return {
     activate(profile) {
       if (profile === null) {
@@ -1113,10 +1134,10 @@ export function createActiveProfileConnector(
       if (profile === null || route === null) return;
       void checkRoutesOnFailure(profile, route, profileGeneration, 1);
     },
-    async recheckRoutes() {
-      const profile = activeProfile;
-      if (profile === null) return;
-      await checkRoutesOnForeground(profile, profileGeneration, true);
+    recheckRoutes,
+    retryNow() {
+      retrySession?.();
+      void recheckRoutes();
     },
     subscribe(listener) {
       listeners.add(listener);

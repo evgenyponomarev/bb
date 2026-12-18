@@ -14,3 +14,4 @@ export {
   useRealtimeConnectionState,
 } from "./useRealtimeState";
 export { QuickActionsHandler } from "./QuickActionsHandler";
+export { ThreadCacheSyncHost } from "./ThreadCacheSyncHost";

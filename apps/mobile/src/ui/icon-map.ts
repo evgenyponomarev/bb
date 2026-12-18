@@ -1,6 +1,7 @@
 import type { IconSvgElement } from "@hugeicons/react-native";
 import Alert02Icon from "@hugeicons/core-free-icons/Alert02Icon";
 import ArrowReloadHorizontalIcon from "@hugeicons/core-free-icons/ArrowReloadHorizontalIcon";
+import ArrowLeft01Icon from "@hugeicons/core-free-icons/ArrowLeft01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import ArrowRight02Icon from "@hugeicons/core-free-icons/ArrowRight02Icon";
 import CancelCircleIcon from "@hugeicons/core-free-icons/CancelCircleIcon";
@@ -110,6 +111,7 @@ const ICON_MAP = {
   Bell: Notification01Icon,
   Camera: Camera01Icon,
   Check: Tick02Icon,
+  ChevronLeft: ArrowLeft01Icon,
   ChevronRight: ArrowRight01Icon,
   CircleCheck: CheckmarkCircle02Icon,
   CircleCheckFilled: [

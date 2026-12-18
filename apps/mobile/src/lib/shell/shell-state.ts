@@ -1,7 +1,9 @@
 import type { SessionState } from "../session/session-scheduler";
+import type { ShellRetryPhase } from "./shell-retry";
 
 export type ShellLoadPhase =
   | { kind: "loading" }
+  | { kind: "loaded" }
   | { kind: "ready" }
   | { kind: "failed"; detail: string }
   | { kind: "http-error"; status: number };
@@ -76,9 +78,54 @@ export function resolveShellScreenState(
     case "http-error":
       return { kind: "webview", serverErrorStatus: input.load.status };
     case "loading":
+    case "loaded":
     case "ready":
       return { kind: "webview", serverErrorStatus: null };
   }
+}
+
+export type StartupState =
+  | { kind: "hidden" }
+  | { kind: "connecting" }
+  | { kind: "offline"; title: string; detail: string };
+
+function isGatewayFailure(status: number): boolean {
+  return status >= 500;
+}
+
+export function resolveStartupState(input: {
+  screen: ShellScreenState;
+  load: ShellLoadPhase;
+  requiresSession: boolean;
+  hasSavedThreads: boolean;
+}): StartupState {
+  const { screen } = input;
+  switch (screen.kind) {
+    case "no-profile":
+      return { kind: "hidden" };
+    case "loading":
+      return { kind: "connecting" };
+    case "error":
+      return screen.action === "re-pair"
+        ? { kind: "hidden" }
+        : { kind: "offline", title: screen.title, detail: screen.detail };
+    case "webview":
+      break;
+  }
+  const status = screen.serverErrorStatus;
+  if (status === null) {
+    return { kind: input.load.kind === "ready" ? "hidden" : "connecting" };
+  }
+  if (input.requiresSession && (status === 401 || status === 403)) {
+    return { kind: "connecting" };
+  }
+  return isGatewayFailure(status) && input.hasSavedThreads
+    ? {
+        kind: "offline",
+        title: "Cannot reach this server",
+        detail: `The server answered with HTTP ${status}.`,
+      }
+    : { kind: "hidden" };
 }
 
 export function revealsShellFailure(
@@ -128,4 +175,20 @@ export function shouldReloadForSession(
       (load.status === 401 || load.status === 403)) ||
       (previous.expiresAt !== next.expiresAt && previous.expiresAt <= now))
   );
+}
+
+export function resolveRetryPhase(input: {
+  screen: ShellScreenState;
+  load: ShellLoadPhase;
+  startup: StartupState;
+}): ShellRetryPhase {
+  const { screen, load, startup } = input;
+  const showsPage = screen.kind === "webview";
+  if (startup.kind === "hidden") {
+    return showsPage && load.kind === "ready" ? "live" : "waiting";
+  }
+  if (load.kind === "failed") return "failed";
+  if (!showsPage) return "waiting";
+  if (load.kind === "http-error") return "failed";
+  return load.kind === "loading" ? "loading" : "waiting";
 }

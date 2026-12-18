@@ -1,7 +1,9 @@
 import { openApplicationUrl } from "@/lib/shell/application-url";
 import {
   buildBridgeEventScript,
+  buildSettledProbeScript,
   parsePageToShellMessage,
+  SETTLE_TIMEOUT_MS,
   type BridgeResponse,
   type NativeScreen,
   type PageCapability,
@@ -36,6 +38,7 @@ export interface ShellBridge {
   resetVoice(): void;
   onMessage(event: WebViewMessageEvent): void;
   send(event: ShellToPageEvent): void;
+  whenSettled(path: string, callback: () => void): () => void;
 }
 
 export function useShellBridge(
@@ -61,6 +64,30 @@ export function useShellBridge(
     [webViewRef],
   );
 
+  const settling = useRef<{ id: string; finish: () => void } | null>(null);
+  const settleCount = useRef(0);
+  const whenSettled = useCallback(
+    (path: string, callback: () => void) => {
+      settleCount.current += 1;
+      const id = `s${settleCount.current}`;
+      const cancel = () => {
+        clearTimeout(timer);
+        if (settling.current?.id === id) settling.current = null;
+      };
+      const finish = () => {
+        cancel();
+        callback();
+      };
+      const timer = setTimeout(finish, SETTLE_TIMEOUT_MS);
+      settling.current = { id, finish };
+      webViewRef.current?.injectJavaScript(
+        buildSettledProbeScript({ id, path }),
+      );
+      return cancel;
+    },
+    [webViewRef],
+  );
+
   const respond = useCallback(
     (id: string, response: BridgeResponse) => {
       send({ type: "response", id, response });
@@ -79,6 +106,9 @@ export function useShellBridge(
           return;
         case "capabilities":
           callbacksRef.current.onCapabilities(message.capabilities);
+          return;
+        case "settled":
+          if (settling.current?.id === message.id) settling.current.finish();
           return;
         case "haptic":
           haptic(message.kind);
@@ -196,7 +226,7 @@ export function useShellBridge(
   );
 
   return useMemo(
-    () => ({ onMessage, send, resetVoice }),
-    [onMessage, send, resetVoice],
+    () => ({ onMessage, send, whenSettled, resetVoice }),
+    [onMessage, send, whenSettled, resetVoice],
   );
 }
